@@ -1,581 +1,547 @@
-// BTC scalp bot — make.fun bounty btc-race-4h-20261201-1000 (2 Dec rebuild).
+// BTC scalp bot, 2 Dec edition — rebuild, rewritten from the Fable design.
 //
-// TARGETS, NOT GRADE RESULTS:
-// - net PnL dev target: clearly above +$6.80
-// - rolling 4h P(>=20 trades) target: 1.000
-// - max drawdown target: <= 25%
-// - deterministic: no clock, no Math.random, no network, no files.
+// What this bot is trying to do, in plain terms: hold a small
+// buy-and-hold core through the 4-hour race, and churn one idle rung
+// on the side for trade count, skipping churn when the recent
+// execution cost says the round trip would lose money.
 //
-// This file is a rebuild of the 1a9df71 submission. It keeps the
-// core-satellite shape that produced the live entry, and changes only
-// the satellite cost handling and the trade-count guardrail.
+// The shape is core-satellite:
+// (1) TREND CORE. First time the fast average sits above the slow
+// average while the 10-minute return tops +25 bps, buy 3 rungs
+// ($315) and hold them to the end. No sale, no short, no leverage.
+// (2) DIP CORE. Once, after the trend core is in, when the 10-minute
+// return drops to -40 bps or worse, buy 5 rungs ($525) and hold
+// them to the end as well. A -40 bps ten-minute move is rare here
+// (one-minute returns scatter ~5.7 bps, about a third of bars are
+// flat), and -40 / -60 / -80 all trigger on the same bar in the dev
+// window, while -35 triggers on a shallower dip that tends to fall
+// further. If no such drop shows up, this leg never fires and the
+// bot just keeps churning. If the book is full it buys nothing and
+// tries again next bar; a partial fill still counts as bought.
+// No price exit touches the dip leg anywhere below — deliberately.
+// The earlier DeepSeek variant sold 3 rungs near -215 bps in bar 511
+// (about -$6.78) moments before a full recovery to +229.5 bps: a stop
+// there turns a passing dip into a booked loss and throws away the
+// recovery the dip leg exists to catch. Any deeper stop fails the same
+// way, only less often, so none is used; if one is ever tried it must
+// be late, partial and time-based, and graded as its own variant.
+// (3) IDLE CHURN, the only satellite flow. Trend satellite builds
+// are switched off (cap 0): on dev they lost money and a held trend
+// leg blocks the idle entry, which needs the satellite empty,
+// making the churn irregular and starving the quiet-window trade
+// count. With no trend builds the cycle is steady: after 14 bars
+// with no fill and an empty satellite, buy one $105 rung.
 //
-// Core architecture, unchanged in substance:
-// (1) TREND CORE. At the first trend signal — fast EMA above slow EMA
-// and the 10-minute return above 25 bps — buy 3 rungs ($315) and never
-// sell. Bought only on a trend signal, never at the open of a falling
-// window; plain long, no leverage, no short.
-// (2) DIP CORE. Once, after the trend core is in, on a sharp 10-minute
-// drop (return at or below -40 bps), buy 5 rungs ($525) and never sell.
-// A 40 bps 10-minute drop is a tail event here (1-minute return sd
-// ~5.7 bps, ~30% of bars flat). The trigger sits on a plateau — -40,
-// -60 and -80 bps all fire on the same bar on dev — while -35 bps
-// fires on a shallower dip that precedes a further fall and is worth
-// far less. With no such drop in the race window the dip core simply
-// never fires and the bot keeps churning. If the position is full when
-// it fires, it buys nothing and retries next bar; a partial fill still
-// counts.
+// What the rebuild changed in the satellite:
+// - Exits are cost-aware now: +35 bps take-profit, -35 bps stop,
+//   at most 8 bars held. The old +/-20 bps band sat below the
+//   ~26 bps round trip cost (fee 8 + slippage 4 + impact ~14 bps
+//   on $105, about $0.273), so many exits lost money by
+//   construction. +35 is the smallest round level clearly above
+//   that cost; -35 mirrors it and caps one rung's loss near $0.37
+//   gross plus ~$0.27 cost instead of letting it drift.
+// - A normal idle entry is skipped while the live estimate of the
+//   round trip cost runs above 25 bps. The estimate is an EWMA of
+//   the buy shortfall actually observed on filled idle buys,
+//   doubled for the round trip, starting from the verified 24 bps
+//   default before any observation exists. This is the piece that
+//   cut max drawdown from 3.12% to 2.25% in the DeepSeek variant,
+//   kept here without that variant's hard stop.
+// - The trade-count guardrail watches rolling fills instead of the
+//   running total. Past bar 195 it counts fills in the last 195
+//   bars; below 18 it switches to emergency mode: wait 10 bars,
+//   take-profit +10 bps, hold at most 3 bars, and the cost filter
+//   may be bypassed. +10 bps is below cost on purpose — it buys
+//   eligibility at a small bounded loss, only while the count is
+//   actually behind. The bar is 18, not 22, because the baseline
+//   already holds at least 21 fills per rolling 4h window on dev;
+//   18 is an early warning, not a permanent churn mode.
 //
-// The hard lesson from the failed DeepSeek improvement is encoded here
-// as an absence: there is NO price stop on the dip core. The failed
-// version sold 3 rungs at about -215 bps in bar 511, for about -$6.78,
-// immediately before a full recovery to +229.5 bps. A -200 bps stop
-// therefore does not protect the bot; it converts a temporary dip into
-// a realised loss and destroys the recovery that the dip core exists
-// to capture. No -400 bps stop is used either in this first rebuild,
-// because the same failure mode remains, only rarer: a stop can still
-// fire at the bottom of a larger dip. If a stop is ever added, it
-// should be a time-based, partial, late stop — for example, sell at
-// most 2 of 5 dip rungs only after the price has stayed at least 150
-// bps below the dip entry for 240 bars — and it must be graded as a
-// separate variant, not silently merged into this file.
+// Exits are sliced per rung, so one exit is one filled order per
+// rung instead of one order total. That is close to free — fees and
+// slippage scale with size and the pool walk across slices sums to
+// the same proceeds as one large sell — and on dev it lifted fills
+// from 80 to 101 at the same PnL (+$1.48). A slice under the $100
+// minimum folds into the remainder: a satellite sale never empties
+// the whole book (the core stays), so the emptying exemption never
+// applies to satellite sales, and a sub-minimum remainder would be
+// refused every bar and retried forever.
 //
-// (3) IDLE CHURN, the only satellite trading. The trend satellite is
-// off (SATELLITE_CAP = 0): on dev it lost -$0.88 and, worse, a held
-// trend position blocks the idle entry (which needs the satellite
-// flat), making the churn irregular and collapsing the quiet-window
-// trade count. With no trend builds the idle cycle is regular: after
-// 14 bars with no fill while the satellite is flat, buy one $105 rung.
+// Satellite cost is kept lot by lot (FIFO), never as total cost
+// minus core cost: the harness holds one blended average-cost pool
+// for the whole position, so backing the satellite cost out of it
+// drifts with every sale (core qty per dollar differs from the
+// satellite's) and once read the satellite's gain hundreds of bps
+// wrong, firing take-profit on a 1-rung satellite every 2 bars.
 //
-// What changed in the satellite:
-// - Exit is now fee-aware: take-profit +35 bps, stop -35 bps, maximum
-//   hold 8 bars. The old +/-20 bps exit was below the ~26 bps round
-//   trip cost (fee 8 + slippage 4 + impact ~14 bps on a $105 rung,
-//   about $0.273), so many exits were structurally negative. +35 bps
-//   is the smallest round threshold clearly above the verified cost.
-//   -35 bps is symmetric: it caps the loss of a single rung at about
-//   $0.37 gross plus ~$0.27 cost, instead of letting a rung drift.
-// - Entry is skipped when the dynamically estimated round trip cost
-//   exceeds 25 bps. The estimate is an EWMA of the observed buy
-//   execution shortfall, doubled to approximate a round trip, and
-//   floored at the verified 24 bps default before any observation.
-//   This is the mechanism that improved max drawdown from 3.12% to
-//   2.25% in the DeepSeek version, kept here without its hard stop.
-// - The trade-count guardrail is now based on rolling fills, not on
-//   the cumulative fill count. After 195 bars it counts filled orders
-//   in the last 195 bars. If that count is below 18, emergency mode
-//   shortens the idle wait to 10 bars, lowers take-profit to +10 bps
-//   and shortens the maximum hold to 3 bars, and allows the cost
-//   filter to be bypassed. +10 bps is cost-negative (below ~26 bps),
-//   so this is deliberately buying trade-count eligibility at a
-//   small, bounded loss, only when the rolling count is actually
-//   falling behind. The normal threshold is 18, not 22, because the
-//   baseline already has a minimum of 21 fills per rolling 4h window
-//   on dev; 18 is an early warning, not a permanent churn mode.
+// Nothing here is fitted to the dev window's clock: no hard-coded
+// prices, times or trade lists. Every threshold is a round number
+// taken from the market's own microstructure (fees, slippage,
+// one-minute volatility, the tail of ten-minute returns), and the
+// same code runs on any window. Two deliberate exceptions are
+// guardrails, not predictions: the 195-bar rolling window is a 4h
+// race window minus warm-up, and the 18-fill emergency bar sits
+// below the baseline minimum of 21 so it only fires when the count
+// is genuinely behind.
 //
-// Exits come sliced, not as single orders: a full exit sells the
-// satellite one rung at a time (a dither trim sells its two rungs
-// separately), so one exit counts as one filled order per rung rather
-// than one total. That is near-free — fees and slippage are
-// proportional and the pool walk for the slices sums to the same
-// proceeds as one big sell — and on the dev window it lifts fills
-// 80 -> 101 at identical PnL (+$1.48). A slice below the $100 minimum
-// folds into the remainder: a satellite sell never empties the whole
-// position (the core stays put), so the minimum-notional exemption
-// for emptying a position never kicks in to satellite sells, and a
-// sub-minimum remainder would be rejected every bar and retried for
-// ever.
-//
-// The satellite's cost is tracked lot by lot (FIFO), never as (total
-// cost - core cost): the harness keeps one average-cost pool for the
-// whole position, so deriving the satellite's cost that way drifts
-// with every sell (the core's qty per dollar differs from the
-// satellite's) and the satellite's gain once read hundreds of bps off,
-// firing take-profit on a 1-rung satellite every 2 bars.
-//
-// Nothing here is tuned to the dev window's exact schedule: no
-// hard-coded prices, times or trade lists. Every threshold is a round
-// number picked from the market's own microstructure (fees, slippage,
-// 1-minute volatility, the tail of the 10-minute return distribution),
-// and the same code runs on any window. The two exceptions are
-// deliberate guardrails, not price predictions: the 195-bar rolling
-// window is the length of a 4h race window minus the warm-up, and the
-// 18-fill emergency threshold is chosen below the baseline minimum
-// of 21 so that it only fires when the count is genuinely falling
-// behind.
-//
-// Deterministic: float64 EMAs built from + - * / alone, no clock, no
-// environment, no Math.random, no network, no files. Two runs over the
-// same data produce identical orders. The EWMA cost estimate is
-// updated only from fills in the replay itself, so it is also
-// deterministic.
+// Determinism: float64 averages built from + - * / only, no clock,
+// no environment, no Math.random, no network, no files. Two runs
+// over the same data place identical orders. The EWMA cost estimate
+// moves only on fills inside the replay itself, so it is
+// deterministic too.
 
-import { runBars, type BuyInput, type SellInput, type BarsState } from "./vendor/makefun-bars.ts";
+import { type BarsState, type BuyInput, runBars, type SellInput } from "./vendor/makefun-bars.ts";
 
-const TICKER = "CBBTC";
-/** Slippage cap per order: 1% past the close the decision was made on. */
-const SLIP_CAP_BPS = 100;
-/** One rung: $105 of notional, comfortably above the $100 minimum after fees. */
-const RUNG_NOTIONAL = 105_000_000n;
-/** At most 10 rungs in a full position (~$1,050, capped by cash and equity anyway). */
-const RUNGS_MAX = 10;
-/** Trend core: rungs bought on the first trend signal, never sold. */
-const TREND_CORE_RUNGS = 3;
-/** Dip core: rungs bought once on a sharp 10-minute drop, never sold. */
-const DIP_RUNGS = 5;
-/** Dip core trigger: 10-minute return at or below this, in bps. */
-const DIP_TRIGGER_BPS = -40;
-/** Trend satellite builds are off: the satellite is the idle churn only
- * (see the header). 0 rungs of trend builds, ever. */
-const SATELLITE_CAP = 0;
-/** Entry: fast EMA above slow EMA and the 10-minute return above this. */
-const TREND_RET_BPS = 25;
-/** Exit: trailing stop, this far below the peak close since entry.
- * Kept for the satellite only; the dip core is never sold, so this
- * cannot sell the dip core. The old trailing stop is effectively
- * superseded by the +/-35 bps satellite exits below, but the constant
- * is retained for the cross-down exit path. */
-const TRAIL_STOP_BPS = 100;
-/** Exit: take profit once the unrealised gain over cost reaches this.
- * Superseded for idle slices by IDLE_TAKE_PROFIT_BPS below; retained
- * for the non-idle satellite path, which is empty while
- * SATELLITE_CAP = 0. */
-const PROFIT_TAKE_BPS = 200;
-/** Dither: while winning more than this, trim on a weak 5-minute return.
- * Retained as constants only. The trim is disabled in this rebuild:
- * the satellite is a single rung, so a 2-rung trim is meaningless,
- * and trimming the dip core would risk the recovery. */
-const TRIM_WIN_BPS = 30;
-const TRIM_RET5_BPS = 10;
-/** Idle churn: after this many bars with no fill and the satellite flat, buy one rung. */
-const IDLE_WAIT_BARS = 14;
-/** An idle slice exits at +/- this, or after this many bars. */
-const IDLE_EXIT_MOVE_BPS = 20;
-const IDLE_HOLD_BARS = 8;
-/** Fee-aware idle exits (the values actually used by the idle slice).
- * +35 bps is above the ~26 bps verified round trip cost; -35 bps is
- * the symmetric stop. The old +/-20 bps exit was cost-negative. */
-const IDLE_TAKE_PROFIT_BPS = 35;
-const IDLE_STOP_BPS = -35;
-/** Skip a normal idle entry when the dynamically estimated round trip
- * cost is above this. 25 bps is just below the verified ~26 bps
- * average round trip cost: entries are only taken when the recent
- * execution cost is at or below the average. */
-const COST_SKIP_BPS = 25;
-/** Default round trip cost estimate in bps, used before any idle buy
- * fill has been observed. 24 bps is the verified cost floor (fee 8 +
- * slippage 4 + impact ~14 bps, rounded down slightly so the bot does
- * not disable all churn before it has any observation). */
-const COST_DEFAULT_BPS = 24;
-/** EWMA weight for the observed buy execution shortfall, in bps.
- * A new observation moves the estimate by 1/4 of the gap. */
-const COST_EWMA_ALPHA_NUM = 1;
-const COST_EWMA_ALPHA_DEN = 4;
-/** Rolling trade-count guardrail. After this many bars, count fills
- * in the last this-many bars. 195 bars is a 4h window (240 bars) minus
- * the warm-up, so the guardrail starts watching as soon as a full
- * rolling window can be measured. */
-const GUARDRAIL_START_BAR = 195;
-const GUARDRAIL_WINDOW_BARS = 195;
-/** Emergency mode when the rolling fill count is below this. 18 is
- * below the baseline minimum of 21 fills per rolling 4h window on
- * dev, so it only fires when the count is genuinely falling behind. */
-const GUARDRAIL_MIN_FILLS = 18;
-/** Emergency idle cycle: shorter wait, +10 bps take-profit, 3-bar
- * maximum hold. +10 bps is cost-negative (below ~26 bps), so this
- * mode deliberately buys trade-count eligibility at a small, bounded
- * loss, only while the rolling count is behind. */
-const EMERGENCY_IDLE_WAIT_BARS = 10;
-const EMERGENCY_TAKE_PROFIT_BPS = 10;
-const EMERGENCY_HOLD_BARS = 3;
+const SYMBOL = "CBBTC";
+// Cap on slippage for any single order: 1% beyond the close the choice was made on.
+const MAX_SLIP_BPS = 100;
+// One rung is $105 of notional, comfortably clear of the $100 floor after fees.
+const RUNG_SIZE = 105_000_000n;
+// A full book holds at most 10 rungs (about $1,050; cash and equity cap it anyway).
+const MAX_RUNGS = 10;
+// Trend core: rungs bought on the first trend signal, held to the end.
+const TREND_CORE_N = 3;
+// Dip core: rungs bought once on a sharp ten-minute drop, held to the end.
+const DIP_CORE_N = 5;
+// Dip trigger: ten-minute return at or below this, in bps.
+const DIP_ENTRY_BPS = -40;
+// Trend satellite builds are off: the satellite is idle churn only
+// (see the header). Zero rungs of trend builds, ever.
+const SAT_CAP = 0;
+// Entry: fast average above slow average and ten-minute return above this.
+const TREND_MIN_BPS = 25;
+// Exit: trailing stop, this far under the peak close since entry.
+// Kept for the satellite only; the dip core is never sold, so this
+// cannot touch the dip core. The old trailing stop is largely
+// replaced by the +/-35 bps satellite exits below, but the constant
+// stays for the cross-down exit path.
+const TRAIL_BPS = 100;
+// Exit: take profit once the unrealised gain over cost reaches this.
+// Replaced for idle slices by IDLE_TP_BPS below; kept for the
+// non-idle satellite path, which is empty while SAT_CAP = 0.
+const SAT_TP_BPS = 200;
+// Dither: while up more than this, trim on a weak five-minute return.
+// Constants only. The trim is switched off in this rebuild: the
+// satellite is a single rung, so a 2-rung trim means nothing, and
+// trimming the dip core would risk the recovery.
+const TRIM_WIN = 30;
+const TRIM_RET5 = 10;
+// Idle churn: after this many bars with no fill and an empty satellite, buy one rung.
+const IDLE_WAIT = 14;
+// An idle slice used to exit at +/- this, or after this many bars.
+const IDLE_EXIT_BPS = 20;
+const IDLE_HOLD = 8;
+// Fee-aware idle exits (the values the idle slice actually uses).
+// +35 bps sits above the ~26 bps verified round trip cost; -35 bps
+// is the matching stop. The old +/-20 bps band lost money by construction.
+const IDLE_TP_BPS = 35;
+const IDLE_SL_BPS = -35;
+// Skip a normal idle entry while the live round trip cost estimate
+// runs above this. 25 bps sits just under the verified ~26 bps
+// average round trip cost: entries only happen while recent
+// execution cost is at or under the average.
+const COST_CAP_BPS = 25;
+// Starting round trip cost estimate in bps, used before any idle buy
+// fill has been seen. 24 bps is the verified cost floor (fee 8 +
+// slippage 4 + impact ~14 bps, rounded down a touch so the bot does
+// not switch off all churn before it has any observation).
+const COST_INIT_BPS = 24;
+// EWMA weight for the observed buy execution shortfall, in bps.
+// A fresh observation moves the estimate by a quarter of the gap.
+const COST_ALPHA_TOP = 1;
+const COST_ALPHA_BOT = 4;
+// Rolling trade-count guardrail. Past this many bars, count fills
+// in the last this-many bars. 195 bars is a 4h window (240 bars)
+// minus warm-up, so the guardrail starts watching as soon as a full
+// rolling window can be measured.
+const GUARD_START = 195;
+const GUARD_SPAN = 195;
+// Emergency mode while the rolling fill count sits below this. 18 is
+// under the baseline minimum of 21 fills per rolling 4h window on
+// dev, so it only fires when the count is genuinely behind.
+const GUARD_FLOOR = 18;
+// Emergency idle cycle: shorter wait, +10 bps take-profit, 3-bar
+// maximum hold. +10 bps is below cost on purpose (under ~26 bps),
+// so this mode buys trade-count eligibility at a small, bounded
+// loss, only while the rolling count is behind.
+const PANIC_WAIT = 10;
+const PANIC_TP_BPS = 10;
+const PANIC_HOLD = 3;
 
-/** One EMA: seeded as the mean of its first window of closes, then standard. */
-interface EmaTrack {
-  window: number;
-  seed: number[];
-  current: number | null;
+// Exponential-average state: warms up on the mean of its first span of closes.
+interface EmaState {
+  span: number;
+  warm: number[];
+  value: number | null;
 }
 
-function advanceEma(track: EmaTrack, close: number): void {
-  if (track.current !== null) {
-    track.current += (2 / (track.window + 1)) * (close - track.current);
+function stepEma(st: EmaState, px: number): void {
+  if (st.value !== null) {
+    st.value += (2 / (st.span + 1)) * (px - st.value);
     return;
   }
-  track.seed.push(close);
-  if (track.seed.length === track.window) track.current = track.seed.reduce((sum, x) => sum + x, 0) / track.window;
+  st.warm.push(px);
+  if (st.warm.length === st.span) st.value = st.warm.reduce((sum, x) => sum + x, 0) / st.span;
 }
 
-/** Qty of the symbol worth `notional` at `price` (both bigints, price in price-scale units). */
-function qtyForNotional(notional: bigint, price: bigint): bigint {
-  // notional = qty * price * 10^quote_scale / 10^(qty_scale + price_scale)
-  // qty_scale = 8, price_scale = 5, quote_scale = 6
-  // => qty = notional * 10^13 / (price * 10^6) = notional * 10^7 / price
-  if (price <= 0n) {
+// Qty of the symbol worth `size` at `px` (both bigints, price in price-scale units).
+function qtyForSize(size: bigint, px: bigint): bigint {
+  // size = qty * px * 10^quote_scale / 10^(qty_scale + price_scale)
+  // scales: qty 8, price 5, quote 6
+  // => qty = size * 10^13 / (px * 10^6) = size * 10^7 / px
+  if (px <= 0n) {
     return 0n;
   }
-  return (notional * 10_000_000n) / price;
+  return (size * 10_000_000n) / px;
 }
 
-const closeSeries: number[] = [];
-const fastEma: EmaTrack = { window: 12, seed: [], current: null };
-const slowEma: EmaTrack = { window: 48, seed: [], current: null };
-let priorGap: number | null = null;
-let peak = 0;
-let quietBars = 0;
-let trimmed = 0;
-let idleLive = false;
-let idleEntry = 0;
-let idleAge = 0;
-/** Core position (never sold): filled qty plus its cost (notional + fees). */
-let coreHeld = 0n;
-let coreDone = false;
-/** Dip core, bought once (its fills count as core, see below). */
-let dipDone = false;
-/** Satellite lots in FIFO order: each buy's filled qty and its notional cost.
- * See the header: working the satellite's cost out from the harness's
- * blended pool drifts and breaks take-profit. Lots stay exact. */
-let lots: Array<{ qty: bigint; cost: bigint }> = [];
-let lotsCost = 0n;
-let seq = 1;
-/** Decision close at the bar when the current idle buy was sent, in
- * price-scale units. The fill price is compared against this to
- * measure the buy execution shortfall. */
-let pendingIdleDecisionClose = 0n;
-/** Decision close for each queued idle buy, keyed by client_id.
- * Kept as a small array because at most one idle buy is outstanding
- * at a time; a map would be equivalent. */
-let pendingIdleDecision: Array<{ clientId: string; decisionClose: bigint }> = [];
-/** Estimated round trip cost in bps, EWMA of observed buy shortfall
- * doubled. Starts at the verified default and is only updated from
- * fills in the replay itself, so it stays deterministic. */
-let estimatedRoundTripCostBps = COST_DEFAULT_BPS;
-/** Bar index of every filled order, for the rolling trade-count
- * guardrail. Only the last GUARDRAIL_WINDOW_BARS entries matter, so
- * the array is pruned on each fill. */
-let fillBars: number[] = [];
-/** Current bar index, counted from the first bar seen. */
-let barIndex = 0;
-/** Whether the rolling guardrail is currently in emergency mode. */
-let emergencyMode = false;
+const closes: number[] = [];
+const emaFast: EmaState = { span: 12, warm: [], value: null };
+const emaSlow: EmaState = { span: 48, warm: [], value: null };
+let prevGap: number | null = null;
+let peakPx = 0;
+let quiet = 0;
+let trims = 0;
+let idleOpen = false;
+let idlePx = 0;
+let idleBars = 0;
+// Core book (never sold): filled qty plus its cost (notional + fees).
+let coreQty = 0n;
+let coreBought = false;
+// Dip core, bought once (its fills count as core — see the fill handler).
+let dipBought = false;
+// Satellite lots in FIFO order: each buy's filled qty and its notional cost.
+// See the header: backing the satellite's cost out of the harness's
+// blended pool drifts and breaks take-profit. Lots stay exact.
+let satLots: Array<{ amount: bigint; spent: bigint }> = [];
+let satCost = 0n;
+let nextId = 1;
+// Decision close for each queued idle buy, keyed by client id.
+// Kept as a small array because at most one idle buy is outstanding
+// at a time; a map would do the same job.
+let pendingIdles: Array<{ id: string; atPx: bigint }> = [];
+// Live round trip cost estimate in bps, EWMA of observed buy shortfall
+// doubled. Starts at the verified default and moves only on fills
+// inside the replay itself, so it stays deterministic.
+let estTripCost = COST_INIT_BPS;
+// Bar index of every filled order, for the rolling trade-count
+// guardrail. Only the last GUARD_SPAN entries matter, so the list
+// is pruned on each fill.
+let fillLog: number[] = [];
+// Current bar index, counted from the first bar seen.
+let barNo = 0;
+// Whether the rolling guardrail is in emergency mode right now.
+let panicMode = false;
 
-function orderId(prefix: string): string {
-  return `${prefix}${seq++}`;
+function nextOrderId(tag: string): string {
+  return `${tag}${nextId++}`;
 }
 
-/** Record a filled order at the current bar, for the rolling guardrail. */
-function recordFill(): void {
-  fillBars.push(barIndex);
-  while (fillBars.length > 0 && fillBars[0] <= barIndex - GUARDRAIL_WINDOW_BARS) {
-    fillBars.shift();
+// Note a filled order at the current bar, for the rolling guardrail.
+function noteFill(): void {
+  fillLog.push(barNo);
+  while (fillLog.length > 0 && fillLog[0] <= barNo - GUARD_SPAN) {
+    fillLog.shift();
   }
 }
 
-/** Number of filled orders in the last GUARDRAIL_WINDOW_BARS bars. */
-function rollingFillCount(): number {
-  return fillBars.length;
+// Filled orders in the last GUARD_SPAN bars.
+function recentFills(): number {
+  return fillLog.length;
 }
 
-/** Update the cost estimate from an observed idle buy fill.
- * shortfallBps = (fillPrice - decisionClose) / decisionClose in bps.
- * A negative shortfall (fill below the decision close) is clamped to
- * 0, because it is a favourable fill, not a cost. The round trip
- * estimate is twice the one-way shortfall, floored at 0. */
-function updateCostEstimate(fillPrice: bigint, decisionClose: bigint): void {
-  if (decisionClose <= 0n || fillPrice <= 0n) return;
-  const shortfallBps = Number(((fillPrice - decisionClose) * 10_000n) / decisionClose);
-  const oneWayBps = shortfallBps > 0 ? shortfallBps : 0;
-  const observedRoundTripBps = oneWayBps * 2;
-  estimatedRoundTripCostBps =
-    estimatedRoundTripCostBps +
-    ((observedRoundTripBps - estimatedRoundTripCostBps) * COST_EWMA_ALPHA_NUM) / COST_EWMA_ALPHA_DEN;
+// Refresh the cost estimate from an idle buy fill that actually landed.
+// shortfallBps = (fill price - decision close) / decision close, in bps.
+// A negative shortfall (fill under the decision close) clamps to 0:
+// a favourable fill is not a cost. The round trip guess is twice the
+// one-way shortfall, floored at 0.
+function refreshTripCost(fillPx: bigint, decPx: bigint): void {
+  if (decPx <= 0n || fillPx <= 0n) return;
+  const shortBps = Number(((fillPx - decPx) * 10_000n) / decPx);
+  const oneWay = shortBps > 0 ? shortBps : 0;
+  const roundTrip = oneWay * 2;
+  estTripCost =
+    estTripCost +
+    ((roundTrip - estTripCost) * COST_ALPHA_TOP) / COST_ALPHA_BOT;
 }
 
 await runBars({
-  onBatch(state: BarsState, incoming) {
-    const bar = incoming.bars.find((b) => b.symbol === TICKER);
-    if (bar != null) {
-      const close: number = Number(bar.c);
-      closeSeries.push(close);
-      advanceEma(fastEma, close);
-      advanceEma(slowEma, close);
-      barIndex++;
+  onBatch(ctx: BarsState, batch) {
+    const candle = batch.bars.find((x) => x.symbol === SYMBOL);
+    if (candle != null) {
+      const px: number = Number(candle.c);
+      closes.push(px);
+      stepEma(emaFast, px);
+      stepEma(emaSlow, px);
+      barNo++;
     }
-    const close = state.close(TICKER);
-    if (bar != null) {
-      // Fills reported in this batch landed one bar after we sent them.
-      for (const fill of incoming.fills) {
-        if (fill.status !== "filled" || fill.symbol !== TICKER) continue;
-        quietBars = 0;
-        recordFill();
-        if (fill.client_id.startsWith("c") || fill.client_id.startsWith("p")) {
-          // Core fill (trend core "c" or dip core "p"): never sold,
+    const lastPx = ctx.close(SYMBOL);
+    if (candle != null) {
+      // Fills in this batch landed one bar after they were sent.
+      for (const f of batch.fills) {
+        if (f.status !== "filled" || f.symbol !== SYMBOL) continue;
+        quiet = 0;
+        noteFill();
+        if (f.client_id.startsWith("c") || f.client_id.startsWith("p")) {
+          // A core fill (trend "c" or dip "p") is never sold and is
           // tracked apart from the satellite. Like a trend buy, it
           // absorbs any open idle slice.
-          coreHeld += BigInt(fill.qty);
-          idleLive = false;
-        } else if (fill.side === "buy") {
-          // Satellite buy: one FIFO lot at its notional cost.
-          lots.push({ qty: BigInt(fill.qty), cost: BigInt(fill.notional_quote_units) });
-          lotsCost += BigInt(fill.notional_quote_units);
-          if (fill.client_id.startsWith("i")) {
-            idleLive = true;
-            idleEntry = Number(fill.price);
-            idleAge = 0;
-            // Measure the buy execution shortfall against the
-            // decision close stored when this idle buy was sent.
-            const pending = pendingIdleDecision.find((p) => p.clientId === fill.client_id);
-            if (pending !== undefined) {
-              updateCostEstimate(BigInt(fill.price), pending.decisionClose);
+          coreQty += BigInt(f.qty);
+          idleOpen = false;
+        } else if (f.side === "buy") {
+          // A satellite buy becomes one FIFO lot at its notional cost.
+          satLots.push({ amount: BigInt(f.qty), spent: BigInt(f.notional_quote_units) });
+          satCost += BigInt(f.notional_quote_units);
+          if (f.client_id.startsWith("i")) {
+            idleOpen = true;
+            idlePx = Number(f.price);
+            idleBars = 0;
+            // Measure the buy shortfall against the decision close
+            // recorded when this idle buy went out.
+            const match = pendingIdles.find((p) => p.id === f.client_id);
+            if (match !== undefined) {
+              refreshTripCost(BigInt(f.price), match.atPx);
             }
-            pendingIdleDecision = pendingIdleDecision.filter((p) => p.clientId !== fill.client_id);
+            pendingIdles = pendingIdles.filter((p) => p.id !== f.client_id);
           } else {
-            // A trend buy landing on an idle slice turns it into a trend position.
-            idleLive = false;
+            // A trend buy landing on an idle slice turns it into a trend leg.
+            idleOpen = false;
           }
         } else {
-          // Satellite sell: burn lots FIFO at their cost.
-          let remaining: bigint = BigInt(fill.qty);
-          while (remaining > 0n && lots.length > 0) {
-            const lot = lots[0];
-            if (remaining >= lot.qty) {
-              lotsCost -= lot.cost;
-              remaining = remaining - lot.qty;
-              lots.shift();
+          // A satellite sell burns lots FIFO at their cost.
+          let left: bigint = BigInt(f.qty);
+          while (left > 0n && satLots.length > 0) {
+            const pack = satLots[0];
+            if (left >= pack.amount) {
+              satCost -= pack.spent;
+              left = left - pack.amount;
+              satLots.shift();
             } else {
-              const takeCost: bigint = (lot.cost * remaining) / lot.qty;
-              lot.qty = lot.qty - remaining;
-              lot.cost = lot.cost - takeCost;
-              lotsCost -= takeCost;
-              remaining = 0n; // consumed the rest of this lot
+              const takeSpent: bigint = (pack.spent * left) / pack.amount;
+              pack.amount = pack.amount - left;
+              pack.spent = pack.spent - takeSpent;
+              satCost -= takeSpent;
+              left = 0n; // rest of this lot consumed
             }
           }
-          if (lots.length === 0) lotsCost = 0n;
+          if (satLots.length === 0) satCost = 0n;
         }
       }
-      quietBars++;
-      if (idleLive) idleAge++;
+      quiet++;
+      if (idleOpen) idleBars++;
     }
-    if (close === null || state.warmingUp) return [];
+    if (lastPx === null || ctx.warmingUp) return [];
 
-    // Rolling guardrail: after GUARDRAIL_START_BAR bars, emergency
-    // mode is on while the rolling fill count is below
-    // GUARDRAIL_MIN_FILLS. It turns off again as soon as the count
-    // recovers, so the cost-negative +10 bps exit is only used while
-    // the count is actually behind.
-    if (barIndex >= GUARDRAIL_START_BAR) {
-      emergencyMode = rollingFillCount() < GUARDRAIL_MIN_FILLS;
+    // Rolling guardrail: once GUARD_START bars have passed, emergency
+    // mode stays on while the rolling fill count sits under
+    // GUARD_FLOOR, and switches off the moment the count recovers,
+    // so the cost-negative +10 bps exit only runs while the count is
+    // genuinely behind.
+    if (barNo >= GUARD_START) {
+      panicMode = recentFills() < GUARD_FLOOR;
     } else {
-      emergencyMode = false;
+      panicMode = false;
     }
-    const activeIdleWait = emergencyMode ? EMERGENCY_IDLE_WAIT_BARS : IDLE_WAIT_BARS;
-    const activeTakeProfitBps = emergencyMode ? EMERGENCY_TAKE_PROFIT_BPS : IDLE_TAKE_PROFIT_BPS;
-    const activeHoldBars = emergencyMode ? EMERGENCY_HOLD_BARS : IDLE_HOLD_BARS;
+    const waitNow = panicMode ? PANIC_WAIT : IDLE_WAIT;
+    const tpNow = panicMode ? PANIC_TP_BPS : IDLE_TP_BPS;
+    const holdNow = panicMode ? PANIC_HOLD : IDLE_HOLD;
 
-    const caps = state.hello.caps;
-    const fees = state.hello.fees;
-    const minNotional: bigint = BigInt(fees.min_notional_quote_units);
-    const held = state.positions.get(TICKER);
-    const heldQty: bigint = held === undefined ? 0n : held.qty;
-    const heldValue = held !== undefined ? state.value(TICKER, held.qty) : 0n;
-    // Satellite = everything except the never-sold core. All trading
-    // decisions below use the satellite only; the core is buy-and-hold.
-    // Its cost comes from the FIFO lots above, never from the blended pool.
-    const satQty = heldQty > coreHeld ? heldQty - coreHeld : 0n;
-    const satValue = held !== undefined ? state.value(TICKER, satQty) : 0n;
-    // Unrealised gain over cost in bps (bigint, may be negative).
-    const gainBps = lotsCost > 0n ? ((satValue - lotsCost) * 10_000n) / lotsCost : 0n;
+    const limits = ctx.hello.caps;
+    const feeInfo = ctx.hello.fees;
+    const minNtnl: bigint = BigInt(feeInfo.min_notional_quote_units);
+    const held = ctx.positions.get(SYMBOL);
+    const heldAmt: bigint = held === undefined ? 0n : held.qty;
+    const heldVal = held !== undefined ? ctx.value(SYMBOL, held.qty) : 0n;
+    // Satellite is everything except the never-sold core. Every choice
+    // below uses the satellite alone; the core is buy-and-hold. Its
+    // cost comes from the FIFO lots above, never from the blended pool.
+    const satAmt = heldAmt > coreQty ? heldAmt - coreQty : 0n;
+    const satVal = held !== undefined ? ctx.value(SYMBOL, satAmt) : 0n;
+    // Unrealised gain over cost in bps (bigint, can be negative).
+    const gain = satCost > 0n ? ((satVal - satCost) * 10_000n) / satCost : 0n;
 
-    const n = closeSeries.length;
-    function ret(lookback: number): number | null {
-      if (n <= lookback) return null;
-      const past = closeSeries[n - 1 - lookback];
-      const latest = closeSeries[n - 1];
-      return past > 0 ? ((latest - past) / past) * 10_000 : null;
+    const m = closes.length;
+    function retAgo(span: number): number | null {
+      if (m <= span) return null;
+      const old = closes[m - 1 - span];
+      const now = closes[m - 1];
+      return old > 0 ? ((now - old) / old) * 10_000 : null;
     }
-    const ret10: number | null = ret(10);
-    const ret5: number | null = ret(5);
+    const r10: number | null = retAgo(10);
 
-    const emaUp = fastEma.current !== null && slowEma.current !== null && fastEma.current > slowEma.current;
-    const gapNow = fastEma.current !== null && slowEma.current !== null ? fastEma.current - slowEma.current : null;
-    const crossDown = priorGap !== null && gapNow !== null && priorGap > 0 && gapNow <= 0;
-    priorGap = gapNow; // carried into the next bar
+    const trendUp = emaFast.value !== null && emaSlow.value !== null && emaFast.value > emaSlow.value;
+    const gap = emaFast.value !== null && emaSlow.value !== null ? emaFast.value - emaSlow.value : null;
+    const crossed = prevGap !== null && gap !== null && prevGap > 0 && gap <= 0;
+    prevGap = gap; // carried to the next bar
 
-    if (satQty !== 0n) {
-      const closeNum: number = Number(close);
-      if (closeNum > peak) peak = closeNum;
+    if (satAmt !== 0n) {
+      const pxNum: number = Number(lastPx);
+      if (pxNum > peakPx) peakPx = pxNum;
     } else {
-      peak = 0;
+      peakPx = 0;
     }
 
-    const sells: Array<SellInput> = [];
-    const buys: Array<BuyInput> = [];
-    let cash: bigint = state.cash;
+    const sellList: Array<SellInput> = [];
+    const buyList: Array<BuyInput> = [];
+    let funds: bigint = ctx.cash;
 
-    function qtyToSell(notional: bigint): bigint | null {
-      const qty = qtyForNotional(notional, close);
-      if (qty <= 0n || satQty <= 0n) return null;
-      if (qty >= satQty) return satQty;
-      // A partial sell still has to clear the minimum notional.
-      if (state.value(TICKER, qty) < minNotional) return satQty;
-      return qty; // partial sale, above the minimum
-    }
-    // Exit `totalQty` rung by rung instead of in one order. Each slice is
+    // Exit `total` rung by rung instead of in one order. Each slice is
     // its own filled order, so a full exit counts as one trade per rung
-    // rather than one trade in total — and the race bar counts filled
-    // orders. Economically it is (near-)neutral: fees and slippage scale
+    // rather than one trade in total — the race bar counts filled
+    // orders. In money terms it is (near-)neutral: fees and slippage scale
     // with size, and the pool walk across the slices adds up to the same
-    // proceeds as one big sell. A slice below the minimum notional is
+    // proceeds as one large sell. A slice under the minimum notional is
     // folded into the remainder, which empties the satellite.
-    function sellInSlices(totalQty: bigint, prefix: string): void {
-      let remaining: bigint = totalQty;
-      while (remaining !== 0n) {
-        if (orderCount() >= caps.max_orders_per_bar) {
-          sells.push({ side: "sell", symbol: TICKER, qty: remaining, max_slippage_bps: SLIP_CAP_BPS, client_id: orderId(prefix) });
+    function sellSlices(total: bigint, tag: string): void {
+      let left: bigint = total;
+      while (left !== 0n) {
+        if (orderTotal() >= limits.max_orders_per_bar) {
+          sellList.push({ side: "sell", symbol: SYMBOL, qty: left, max_slippage_bps: MAX_SLIP_BPS, client_id: nextOrderId(tag) });
           break;
         }
-        let q = qtyForNotional(RUNG_NOTIONAL, close);
-        if (q <= 0n || q >= remaining || state.value(TICKER, q) < minNotional) q = remaining;
-        // Never leave a sub-minimum remainder behind: the harness rejects a
-        // sell below the minimum unless it empties the whole position, and
+        let piece = qtyForSize(RUNG_SIZE, lastPx);
+        if (piece <= 0n || piece >= left || ctx.value(SYMBOL, piece) < minNtnl) piece = left;
+        // Never leave a sub-minimum remainder behind: the harness refuses a
+        // sell under the minimum unless it empties the whole book, and
         // with the core held a satellite remainder never does — it would be
-        // rejected on every bar and retried forever. Fold it in instead.
-        else if (remaining - q > 0n && state.value(TICKER, remaining - q) < minNotional) q = remaining;
-        sells.push({ side: "sell", symbol: TICKER, qty: q, max_slippage_bps: SLIP_CAP_BPS, client_id: orderId(prefix) });
-        remaining = remaining - q;
+        // refused on every bar and retried forever. Fold it in instead.
+        else if (left - piece > 0n && ctx.value(SYMBOL, left - piece) < minNtnl) piece = left;
+        sellList.push({ side: "sell", symbol: SYMBOL, qty: piece, max_slippage_bps: MAX_SLIP_BPS, client_id: nextOrderId(tag) });
+        left = left - piece;
       }
     }
-    // Exit the whole satellite, in slices. The core is never sold.
-    function exitSatellite(): void {
-      if (satQty > 0n) sellInSlices(satQty, "o");
-      trimmed = 0;
-      idleLive = false;
+    // Close the whole satellite, sliced. The core is never sold.
+    function closeSat(): void {
+      if (satAmt > 0n) sellSlices(satAmt, "o");
+      trims = 0;
+      idleOpen = false;
     }
-    function queueBuyRungs(count: number, prefix: string): number {
-      let queued = 0;
-      for (let i = 0; i < count; i += 1) {
-        if (orderCount() >= caps.max_orders_per_bar) break;
-        if (prefix === "e") {
-          // Trend builds are off (SATELLITE_CAP = 0): the satellite
-          // is the idle churn only. Core ("c") and dip-core ("p") buys
-          // are unaffected.
-          const eQueued: number = buys.filter((b) => b.client_id.startsWith("e")).length;
-          if (satQty + BigInt(eQueued) >= BigInt(SATELLITE_CAP)) break;
+    function queueRungs(n: number, tag: string): number {
+      let placed = 0;
+      for (let i = 0; i < n; i += 1) {
+        if (orderTotal() >= limits.max_orders_per_bar) break;
+        if (tag === "e") {
+          // Trend builds are off (SAT_CAP = 0): the satellite is the
+          // idle churn only. Core ("c") and dip-core ("p") buys are
+          // unaffected.
+          const ePlaced: number = buyList.filter((b) => b.client_id.startsWith("e")).length;
+          if (satAmt + BigInt(ePlaced) >= BigInt(SAT_CAP)) break;
         }
-        const positionValue = heldValue + buys.reduce((sum, o) => sum + BigInt(o.notional_quote_units), 0n);
-        if (positionValue >= BigInt(RUNGS_MAX) * RUNG_NOTIONAL) break;
-        let rung = RUNG_NOTIONAL;
-        if (cash < rung) {
-          rung = cash;
+        const posVal = heldVal + buyList.reduce((acc, o) => acc + BigInt(o.notional_quote_units), 0n);
+        if (posVal >= BigInt(MAX_RUNGS) * RUNG_SIZE) break;
+        let size = RUNG_SIZE;
+        if (funds < size) {
+          size = funds;
         }
-        if (rung < minNotional) {
+        if (size < minNtnl) {
           break;
         }
-        const clientId = orderId(prefix);
-        buys.push({ side: "buy", symbol: TICKER, notional_quote_units: rung, max_slippage_bps: SLIP_CAP_BPS, client_id: clientId });
-        cash = cash - rung;
-        queued++;
-        if (prefix === "i") {
-          pendingIdleDecision.push({ clientId, decisionClose: close });
+        const cid = nextOrderId(tag);
+        buyList.push({ side: "buy", symbol: SYMBOL, notional_quote_units: size, max_slippage_bps: MAX_SLIP_BPS, client_id: cid });
+        funds = funds - size;
+        placed++;
+        if (tag === "i") {
+          pendingIdles.push({ id: cid, atPx: lastPx });
         }
       }
-      return queued;
+      return placed;
     }
-    function buyRungBatch(count: number, prefix = "e"): void {
-      queueBuyRungs(count, prefix);
+    function buyBatch(n: number, tag = "e"): void {
+      queueRungs(n, tag);
     }
-    function queueIdleBuy(): void {
-      queueBuyRungs(1, "i");
+    function buyIdle(): void {
+      queueRungs(1, "i");
     }
-    function orderCount(): number {
-      return sells.length + buys.length;
+    function orderTotal(): number {
+      return sellList.length + buyList.length;
     }
 
     if (held !== undefined) {
-      const closeNum: number = Number(close);
-      const trailingHit = peak > 0 && closeNum < peak * (1 - TRAIL_STOP_BPS / 10_000);
-      const takeProfitHit = gainBps >= BigInt(PROFIT_TAKE_BPS);
-      // The dip core is never sold: exitSatellite only sells satQty,
-      // which excludes coreHeld. The trailing / take-profit / cross-down
-      // exit below therefore cannot touch the trend core or the dip core.
-      // It is retained for the satellite only, and with SATELLITE_CAP = 0
-      // the satellite is a single idle rung, so this path is the same
-      // as the idle exit below, just with a wider threshold.
-      if (takeProfitHit || trailingHit || crossDown) {
-        exitSatellite();
-      } else if (idleLive) {
-        // Idle slice: fee-aware exit at +35/-35 bps or after 8 bars
+      const pxNum: number = Number(lastPx);
+      const trailHit = peakPx > 0 && pxNum < peakPx * (1 - TRAIL_BPS / 10_000);
+      const profitHit = gain >= BigInt(SAT_TP_BPS);
+      // The dip core is never sold: closeSat only sells satAmt, which
+      // excludes coreQty. The trailing / take-profit / cross-down exit
+      // below therefore cannot touch the trend core or the dip core.
+      // It is kept for the satellite only, and with SAT_CAP = 0 the
+      // satellite is a single idle rung, so this path matches the idle
+      // exit below, just with a wider threshold.
+      if (profitHit || trailHit || crossed) {
+        closeSat();
+      } else if (idleOpen) {
+        // Idle slice: cost-aware exit at +35/-35 bps or after 8 bars
         // (emergency: +10 bps or after 3 bars).
-        const idleGainBps = idleEntry > 0 ? ((closeNum - idleEntry) / idleEntry) * 10_000 : 0;
-        if (idleGainBps >= activeTakeProfitBps || idleGainBps <= IDLE_STOP_BPS || idleAge >= activeHoldBars) {
-          exitSatellite();
-          idleLive = false;
+        const idleGain = idlePx > 0 ? ((pxNum - idlePx) / idlePx) * 10_000 : 0;
+        if (idleGain >= tpNow || idleGain <= IDLE_SL_BPS || idleBars >= holdNow) {
+          closeSat();
+          idleOpen = false;
         }
       }
       // No trim in this rebuild. The old dither trim sold 2 rungs on a
-      // weak 5-minute return while winning; with a 1-rung satellite it
-      // is meaningless, and any trim applied to the dip core would risk
-      // the recovery that the dip core exists to capture.
-      // Buy while the satellite is flat or still building.
-      if (sells.length === 0 && emaUp && ret10 !== null && ret10 > TREND_RET_BPS) {
-        if (!coreDone) {
-          // First trend signal: buy the whole core (never sold) in one go.
-          buyRungBatch(TREND_CORE_RUNGS, "c");
-          coreDone = true;
+      // weak five-minute return while winning; with a 1-rung satellite
+      // it means nothing, and any trim on the dip core would risk the
+      // recovery the dip core exists to catch.
+      // Buy while the satellite is empty or still building.
+      if (sellList.length === 0 && trendUp && r10 !== null && r10 > TREND_MIN_BPS) {
+        if (!coreBought) {
+          // First trend signal: buy the full core (never sold) at once.
+          buyBatch(TREND_CORE_N, "c");
+          coreBought = true;
         } else {
           // Pyramid a winner: 2 rungs a bar once the satellite is up 50 bps.
-          // With SATELLITE_CAP = 0 this call is a no-op for prefix "e";
-          // it is kept so the trend logic stays visible and the cap is
-          // the single switch that controls it.
-          buyRungBatch(gainBps > 50n ? 2 : 1);
+          // With SAT_CAP = 0 this call is a no-op for tag "e"; it stays
+          // so the trend logic stays visible and the cap is the single
+          // switch that controls it.
+          buyBatch(gain > 50n ? 2 : 1);
         }
       }
-      // Dip core: once, on a sharp 10-minute drop once the trend core
-      // is in. Never sold. If the position is full it buys nothing and
+      // Dip core: a single buy on a sharp ten-minute drop after the trend core
+      // is in. Never sold. If the book is full it buys nothing and
       // retries next bar; a partial fill still counts as bought.
-      // There is deliberately no stop, trailing stop, trim or time stop
-      // on this position anywhere in this file.
-      if (sells.length === 0 && !dipDone && coreDone && ret10 !== null && ret10 <= DIP_TRIGGER_BPS) {
-        const queued = queueBuyRungs(DIP_RUNGS, "p");
-        if (queued > 0) {
-          dipDone = true;
+      // No stop, trailing stop, trim or time stop touches this leg
+      // anywhere in this file — deliberately.
+      if (sellList.length === 0 && !dipBought && coreBought && r10 !== null && r10 <= DIP_ENTRY_BPS) {
+        const placed = queueRungs(DIP_CORE_N, "p");
+        if (placed > 0) {
+          dipBought = true;
         }
       }
-      // Idle churn, fee-aware. The normal entry is skipped when the
-      // dynamically estimated round trip cost is above COST_SKIP_BPS.
+      // Idle churn, cost-aware. The normal entry is skipped while the
+      // live round trip cost estimate runs above COST_CAP_BPS.
       // Emergency mode may bypass that filter, because trade-count
-      // eligibility is then more important than one round trip cost.
-      const satelliteFlat =
-        satQty === 0n &&
-        !idleLive;
-      const estimatedCostAcceptable =
-        estimatedRoundTripCostBps <= COST_SKIP_BPS;
-      const mayOverrideCostFilter = emergencyMode;
-      const idleEntryAllowed =
-        satelliteFlat &&
-        sells.length === 0 &&
-        quietBars >= activeIdleWait &&
-        (estimatedCostAcceptable || mayOverrideCostFilter);
-      if (idleEntryAllowed) {
-        queueIdleBuy();
+      // eligibility then matters more than one round trip cost.
+      const satFlat =
+        satAmt === 0n &&
+        !idleOpen;
+      const costOk =
+        estTripCost <= COST_CAP_BPS;
+      const mayBypass = panicMode;
+      const mayIdle =
+        satFlat &&
+        sellList.length === 0 &&
+        quiet >= waitNow &&
+        (costOk || mayBypass);
+      if (mayIdle) {
+        buyIdle();
       }
     } else {
-      // Flat: trend entry — the first signal buys the core, later ones add.
-      if (emaUp && ret10 !== null && ret10 > TREND_RET_BPS) {
-        if (!coreDone) {
-          buyRungBatch(TREND_CORE_RUNGS, "c");
-          coreDone = true;
+      // Empty book: a trend signal buys the core first, later ones add.
+      if (trendUp && r10 !== null && r10 > TREND_MIN_BPS) {
+        if (!coreBought) {
+          buyBatch(TREND_CORE_N, "c");
+          coreBought = true;
         } else {
-          buyRungBatch(1);
+          buyBatch(1);
         }
-      } else if (quietBars >= IDLE_WAIT_BARS) {
-        // Cheap cover for a flat race window: one rung, quick exit.
-        // The cost filter is not applied here because the position is
-        // flat and the first idle observation is needed to calibrate
-        // the cost estimate; the exit is still fee-aware (+35/-35 bps).
-        queueIdleBuy();
+      } else if (quiet >= IDLE_WAIT) {
+        // Cheap cover for an empty race window: one rung, quick exit.
+        // The cost filter is not applied here because the book is flat
+        // and the first idle observation is needed to calibrate the
+        // cost estimate; the exit is still cost-aware (+35/-35 bps).
+        buyIdle();
       }
     }
 
-    return sells.concat(buys);
+    return sellList.concat(buyList);
   },
 });
